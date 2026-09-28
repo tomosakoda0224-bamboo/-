@@ -89,7 +89,7 @@ def load_categories(category_sheet):
     return result or DEFAULT_CATEGORIES.copy()
 
 
-def load_expenses(expense_sheet, start, end):
+def load_expenses(expense_sheet, start=None, end=None):
     """対象期間内のすべての支出を新しい順で返す。"""
     rows = expense_sheet.get_all_records()
     if not rows:
@@ -104,13 +104,11 @@ def load_expenses(expense_sheet, start, end):
     frame["金額"] = (
         pd.to_numeric(frame["金額"], errors="coerce").fillna(0).astype(int)
     )
-    frame = frame[
-        frame["日付"].between(
-            pd.Timestamp(start),
-            pd.Timestamp(end),
-            inclusive="both",
-        )
-    ].copy()
+    frame = frame[frame["日付"].notna()].copy()
+    if start is not None and end is not None:
+        frame = frame[
+            frame["日付"].between(pd.Timestamp(start), pd.Timestamp(end))
+        ].copy()
     frame["日付"] = frame["日付"].dt.strftime("%Y-%m-%d")
     return frame.sort_values(["日付", "登録日時"], ascending=False)
 
@@ -133,7 +131,12 @@ def render_calendar(start, end, daily_amounts):
         days.append(cursor)
         cursor += timedelta(days=1)
 
-    cells = []
+    # 月曜日を先頭に固定し、期間開始日より前を空欄で埋める。
+    cells = [
+        f'<div class="cal-weekday {"saturday" if i == 5 else "sunday" if i == 6 else ""}">{name}</div>'
+        for i, name in enumerate(["月", "火", "水", "木", "金", "土", "日"])
+    ]
+    cells.extend('<div aria-hidden="true"></div>' for _ in range(start.weekday()))
 
     for day in days:
         day_key = day.isoformat()
@@ -149,8 +152,9 @@ def render_calendar(start, end, daily_amounts):
             f"<strong>¥{amount:,}</strong>" if amount else "<span>—</span>"
         )
         today_class = " today" if day == date.today() else ""
+        weekday_class = " saturday" if day.weekday() == 5 else " sunday" if day.weekday() == 6 else ""
         cells.append(
-            f"""<div class="cal-cell{today_class}" style="background:{background}">
+            f"""<div class="cal-cell{today_class}{weekday_class}" style="background:{background}">
             <small>{day.month}/{day.day}</small>{amount_html}</div>"""
         )
 
@@ -210,6 +214,9 @@ st.markdown(
     .cal-cell small{color:#52645c;font-weight:700}
     .cal-cell strong{color:#7c2f1f;font-size:.9rem}
     .cal-cell span{color:#aaa}
+    .cal-weekday{text-align:center;color:#52645c;font-weight:700;padding:4px 0}
+    .cal-weekday.saturday,.cal-cell.saturday small{color:#2563eb}
+    .cal-weekday.sunday,.cal-cell.sunday small{color:#dc2626}
     .cal-cell.today{outline:3px solid #2f7257}
 
     .category-chip{
@@ -251,7 +258,21 @@ st.markdown(
 
     @media(max-width:700px){
       .block-container{padding:1rem .4rem}
-      .hero{padding:22px}
+      .hero{padding:10px 14px;margin-bottom:8px;border-radius:14px}
+      .hero h1{font-size:1.35rem}
+      .hero p{font-size:.72rem;margin-top:3px}
+      .st-key-entry-compact [data-testid="stVerticalBlock"]{gap:.45rem}
+      .st-key-entry-compact [data-testid="stForm"]{padding:10px}
+      .st-key-entry-compact h3{font-size:1.1rem;padding:0 0 .2rem}
+      .st-key-entry-compact [data-testid="stHorizontalBlock"]{
+        display:grid !important;
+        grid-template-columns:minmax(0,1.3fr) repeat(2,minmax(0,1fr));
+        gap:8px !important
+      }
+      .st-key-entry-compact [data-testid="stHorizontalBlock"] > div{
+        width:100% !important;min-width:0 !important;flex:none !important
+      }
+      .cal-weekday{font-size:.75rem}
 
       .calendar-grid{
         grid-template-columns:repeat(7,minmax(0,1fr));
@@ -357,75 +378,75 @@ entry_tab, report_tab = st.tabs(["✍️ 支出を入力", "📊 集計・カレ
 
 
 with entry_tab:
-    with st.form("expense_form", clear_on_submit=True, border=True):
-        st.subheader("新しい支出")
-        st.caption("日付は 年 → 月 → 日 の順に選択できます。")
+    with st.container(key="entry-compact"):
+        with st.form("expense_form", clear_on_submit=True, border=True):
+            st.subheader("新しい支出")
 
-        today = date.today()
-        year_col, month_col, day_col = st.columns(3)
+            today = date.today()
+            year_col, month_col, day_col = st.columns(3)
 
-        with year_col:
-            year = st.selectbox(
-                "年",
-                range(today.year - 10, today.year + 2),
-                index=10,
-            )
-
-        with month_col:
-            month = st.selectbox(
-                "月",
-                range(1, 13),
-                index=today.month - 1,
-            )
-
-        max_day = calendar.monthrange(year, month)[1]
-        with day_col:
-            day = st.selectbox(
-                "日",
-                range(1, max_day + 1),
-                index=min(today.day, max_day) - 1,
-            )
-
-        item = st.text_input("購入品", placeholder="例：日用品、ランチ")
-        amount_text = st.text_input("金額（円）", placeholder="例：1280")
-        labels = [f"{icon} {name}" for name, icon in categories.items()]
-        selected_label = st.radio(
-            "カテゴリー",
-            labels,
-            horizontal=True,
-        )
-
-        submitted = st.form_submit_button(
-            "スプレッドシートに保存",
-            type="primary",
-            use_container_width=True,
-        )
-
-        if submitted:
-            cleaned = (
-                amount_text.replace(",", "").replace("¥", "").strip()
-            )
-
-            if not item.strip():
-                st.error("購入品を入力してください。")
-            elif not cleaned.isdigit():
-                st.error("金額は0以上の半角数字で入力してください。")
-            else:
-                category = selected_label.split(" ", 1)[1]
-                expense_sheet.append_row(
-                    [
-                        str(uuid.uuid4()),
-                        date(year, month, day).isoformat(),
-                        item.strip(),
-                        int(cleaned),
-                        category,
-                        datetime.now().isoformat(timespec="seconds"),
-                    ],
-                    value_input_option="USER_ENTERED",
+            with year_col:
+                year = st.selectbox(
+                    "年",
+                    range(today.year - 10, today.year + 2),
+                    index=10,
                 )
-                st.success(
-                    f"{item.strip()}（{money(cleaned)}）を保存しました。"
+
+            with month_col:
+                month = st.selectbox(
+                    "月",
+                    range(1, 13),
+                    index=today.month - 1,
                 )
+
+            with day_col:
+                day = st.selectbox(
+                    "日",
+                    range(1, 32),
+                    index=today.day - 1,
+                )
+
+            item = st.text_input("購入品", placeholder="例：日用品、ランチ")
+            amount_text = st.text_input("金額（円）", placeholder="例：1280")
+            labels = [f"{icon} {name}" for name, icon in categories.items()]
+            selected_label = st.selectbox(
+                "カテゴリー",
+                labels,
+            )
+
+            submitted = st.form_submit_button(
+                "スプレッドシートに保存",
+                type="primary",
+                use_container_width=True,
+            )
+
+            if submitted:
+                cleaned = (
+                    amount_text.replace(",", "").replace("¥", "").strip()
+                )
+
+                if day > calendar.monthrange(year, month)[1]:
+                    st.error("選択した年月にはその日がありません。日付を確認してください。")
+                elif not item.strip():
+                    st.error("購入品を入力してください。")
+                elif not cleaned.isdigit():
+                    st.error("金額は0以上の半角数字で入力してください。")
+                else:
+                    category = selected_label.split(" ", 1)[1]
+                    expense_sheet.append_row(
+                        [
+                            str(uuid.uuid4()),
+                            date(year, month, day).isoformat(),
+                            item.strip(),
+                            int(cleaned),
+                            category,
+                            datetime.now().isoformat(timespec="seconds"),
+                        ],
+                        value_input_option="USER_ENTERED",
+                    )
+                    st.success(
+                        f"{item.strip()}（{money(cleaned)}）を保存しました。"
+                    )
 
     with st.expander("➕ カテゴリーを追加"):
         with st.form("category_form", clear_on_submit=True):
@@ -502,7 +523,10 @@ with report_tab:
             st.session_state.period_offset += 1
             st.rerun()
 
-    expenses = load_expenses(expense_sheet, start, end)
+    all_expenses = load_expenses(expense_sheet)
+    expenses = all_expenses[
+        all_expenses["日付"].between(start.isoformat(), end.isoformat())
+    ].copy()
     total = int(expenses["金額"].sum()) if not expenses.empty else 0
     days_used = (
         int(expenses["日付"].nunique()) if not expenses.empty else 0
@@ -529,12 +553,30 @@ with report_tab:
     )
     render_calendar(start, end, daily)
 
-    if expenses.empty:
-        st.info("この期間の支出はまだありません。")
-    else:
-        st.subheader("支出一覧")
+    st.subheader("支出一覧・検索")
+    keyword = st.text_input(
+        "購入品で検索", placeholder="例：ローソン", key="expense_search"
+    ).strip()
+    search_scope = st.radio(
+        "検索対象", ["表示中の期間", "全期間"], horizontal=True,
+        key="expense_search_scope",
+    )
+    records = all_expenses if search_scope == "全期間" else expenses
+    if keyword:
+        records = records[
+            records["購入品"].fillna("").astype(str).str.contains(
+                keyword, case=False, regex=False, na=False
+            )
+        ]
+    scope_label = "全期間" if search_scope == "全期間" else f"{start:%Y/%m/%d}〜{end:%Y/%m/%d}"
+    st.caption(f"対象：{scope_label}（購入品の部分一致）。上の集計・カレンダーは表示期間全体です。")
+    st.metric("該当する明細の合計", money(records["金額"].sum()))
+    st.caption(f"該当件数：{len(records):,}件")
 
-        for _, row in expenses.iterrows():
+    if records.empty:
+        st.info("該当する支出はありません。")
+    else:
+        for _, row in records.iterrows():
             record_id = str(row["record_id"])
 
             with st.container(key=f"expense-row-{record_id}"):
